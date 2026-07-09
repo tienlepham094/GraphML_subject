@@ -14,15 +14,20 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from ogb.nodeproppred import Evaluator, PygNodePropPredDataset
 from torch_sparse import SparseTensor
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from load_dataset import AccuracyEvaluator, load_products
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Simple PyG reproduction runner for GAMLP on ogbn-products"
+        description="Simple PyG reproduction runner for GAMLP on Amazon Computers"
     )
-    parser.add_argument("--dataset-root", type=str, default="/kaggle/working/data")
+    parser.add_argument("--dataset-root", type=str, default="data")
     parser.add_argument("--output-dir", type=str, default="outputs/gamlp_original")
     parser.add_argument("--mode", choices=["plain", "rlu"], default="plain")
     parser.add_argument("--method", choices=["R_GAMLP", "JK_GAMLP"], default="R_GAMLP")
@@ -361,23 +366,6 @@ def build_model(args, in_feats, num_classes, use_label):
     return RGAMLP(in_feats, args.hidden, num_classes, num_hops, args, use_label=use_label)
 
 
-def load_products(root, logger):
-    dataset = PygNodePropPredDataset(name="ogbn-products", root=root)
-    split_idx = dataset.get_idx_split()
-    data = dataset[0]
-    labels = data.y.squeeze().long()
-    logger.info(
-        "Loaded ogbn-products | nodes=%d edges=%d train=%d valid=%d test=%d classes=%d",
-        data.num_nodes,
-        data.edge_index.size(1),
-        split_idx["train"].numel(),
-        split_idx["valid"].numel(),
-        split_idx["test"].numel(),
-        dataset.num_classes,
-    )
-    return data, labels, split_idx, dataset.num_classes
-
-
 def build_mean_adj(edge_index, num_nodes):
     adj_t = SparseTensor(
         row=edge_index[1],
@@ -390,7 +378,8 @@ def build_mean_adj(edge_index, num_nodes):
 
 @torch.no_grad()
 def precompute_features(data, num_hops, cache_dir, cache_features, logger):
-    cache_path = Path(cache_dir) / f"ogbn_products_hops_{num_hops}.pt"
+    cache_name = getattr(data, "cache_name", "graph")
+    cache_path = Path(cache_dir) / f"{cache_name}_hops_{num_hops}.pt"
     if cache_features and cache_path.exists():
         logger.info("Loading cached hop features from %s", cache_path)
         return torch.load(cache_path, map_location="cpu")
@@ -588,10 +577,10 @@ def run_once(args, run_id, device):
     logger.info("Args: %s", json.dumps(vars(args), sort_keys=True))
     set_seed(args.seed + run_id)
 
-    data, labels, split_idx, num_classes = load_products(args.dataset_root, logger)
+    data, labels, split_idx, num_classes = load_products(args.dataset_root, logger, split_seed=args.seed + run_id)
     feats = precompute_features(data, args.num_hops, args.cache_dir, args.cache_features, logger)
     in_feats = feats[0].size(1)
-    evaluator = Evaluator(name="ogbn-products")
+    evaluator = AccuracyEvaluator()
     adj_t, deg = build_mean_adj(data.edge_index, data.num_nodes)
     labels = labels.cpu()
     split_idx = {k: v.cpu() for k, v in split_idx.items()}

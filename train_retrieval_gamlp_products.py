@@ -14,15 +14,16 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from ogb.nodeproppred import Evaluator, PygNodePropPredDataset
 from torch_sparse import SparseTensor
+
+from load_dataset import AccuracyEvaluator, load_products
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Retrieval-Guided Adaptive Multi-Hop GAMLP for ogbn-products"
+        description="Retrieval-Guided Adaptive Multi-Hop GAMLP for Amazon Computers"
     )
-    parser.add_argument("--dataset-root", type=str, default="/kaggle/working/data")
+    parser.add_argument("--dataset-root", type=str, default="data")
     parser.add_argument("--output-dir", type=str, default="outputs/retrieval_gamlp")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--num-runs", type=int, default=1)
@@ -318,23 +319,6 @@ class RetrievalGAMLP(nn.Module):
         return out
 
 
-def load_products(root, logger):
-    dataset = PygNodePropPredDataset(name="ogbn-products", root=root)
-    split_idx = dataset.get_idx_split()
-    data = dataset[0]
-    labels = data.y.squeeze().long()
-    logger.info(
-        "Loaded ogbn-products | nodes=%d edges=%d train=%d valid=%d test=%d classes=%d",
-        data.num_nodes,
-        data.edge_index.size(1),
-        split_idx["train"].numel(),
-        split_idx["valid"].numel(),
-        split_idx["test"].numel(),
-        dataset.num_classes,
-    )
-    return data, labels, split_idx, dataset.num_classes
-
-
 def build_mean_adj(edge_index, num_nodes):
     adj_t = SparseTensor(
         row=edge_index[1],
@@ -347,7 +331,8 @@ def build_mean_adj(edge_index, num_nodes):
 
 @torch.no_grad()
 def precompute_features(data, num_hops, cache_dir, cache_features, logger):
-    cache_path = Path(cache_dir) / f"ogbn_products_hops_{num_hops}.pt"
+    cache_name = getattr(data, "cache_name", "graph")
+    cache_path = Path(cache_dir) / f"{cache_name}_hops_{num_hops}.pt"
     if cache_features and cache_path.exists():
         logger.info("Loading cached hop features from %s", cache_path)
         return torch.load(cache_path, map_location="cpu")
@@ -428,8 +413,9 @@ def remove_self_neighbors(neigh, sims, topk):
 def compute_retrieval(feats, args, logger):
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_name = "amazon_computer"
     cache_key = (
-        f"ogbn_products_retrieval_h{args.num_hops}_k{args.retrieval_topk}_"
+        f"{cache_name}_retrieval_h{args.num_hops}_k{args.retrieval_topk}_"
         f"{args.retrieval_embedding}_{args.cache_dtype}.pt"
     )
     cache_path = cache_dir / cache_key
@@ -546,12 +532,12 @@ def train_model(args, run_id, device):
     logger.info("Args: %s", json.dumps(vars(args), sort_keys=True))
     set_seed(args.seed + run_id)
 
-    data, labels, split_idx, num_classes = load_products(args.dataset_root, logger)
+    data, labels, split_idx, num_classes = load_products(args.dataset_root, logger, split_seed=args.seed + run_id)
     feats = precompute_features(data, args.num_hops, args.cache_dir, args.cache_features, logger)
     ret_feats, neighbors, scores = compute_retrieval(feats, args, logger)
     labels = labels.cpu()
     split_idx = {k: v.cpu() for k, v in split_idx.items()}
-    evaluator = Evaluator(name="ogbn-products")
+    evaluator = AccuracyEvaluator()
 
     model = RetrievalGAMLP(feats[0].size(1), args.hidden, num_classes, args.num_hops + 1, args).to(device)
     logger.info("Model params: %d", sum(p.numel() for p in model.parameters()))
