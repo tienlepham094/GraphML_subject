@@ -9,7 +9,7 @@ torch_sparse_stub = types.ModuleType("torch_sparse")
 torch_sparse_stub.SparseTensor = object
 sys.modules.setdefault("torch_sparse", torch_sparse_stub)
 
-from train_retrieval_gamlp_products import (
+from train_retrieval_gamlp_v2 import (
     RetrievalEmbeddingNet,
     aggregate_retrieved_features,
     should_refresh_retrieval,
