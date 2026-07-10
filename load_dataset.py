@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,8 +43,13 @@ def build_stratified_split(labels, train_ratio=0.6, valid_ratio=0.2, seed=42, sp
     if split_dir is not None:
         split_dir = Path(split_dir)
         split_dir.mkdir(parents=True, exist_ok=True)
-        for name, idx in split_idx.items():
-            torch.save(idx.cpu(), split_dir / f"{name}.pt")
+        split_path = split_dir / "split_idx.csv"
+        with split_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["split", "idx"])
+            for name, idx in split_idx.items():
+                for value in idx.cpu().tolist():
+                    writer.writerow([name, int(value)])
     return split_idx
 
 
@@ -58,6 +64,27 @@ def find_amazon_computer_npz(root):
 
 def load_split_indices(split_dir, logger=None, split_seed=42):
     split_dir = Path(split_dir)
+    split_csv = split_dir / "split_idx.csv"
+    if split_csv.exists():
+        split_parts = {"train": [], "valid": [], "test": []}
+        with split_csv.open("r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                split_name = row["split"]
+                if split_name not in split_parts:
+                    raise ValueError(f"Unknown split name '{split_name}' in {split_csv}")
+                split_parts[split_name].append(int(row["idx"]))
+        split_idx = {name: torch.as_tensor(values, dtype=torch.long) for name, values in split_parts.items()}
+        if logger is not None:
+            logger.info(
+                "Loaded split indices from %s | train=%d valid=%d test=%d",
+                split_csv,
+                split_idx["train"].numel(),
+                split_idx["valid"].numel(),
+                split_idx["test"].numel(),
+            )
+        return split_idx
+
     split_paths = {name: split_dir / f"{name}.pt" for name in ("train", "valid", "test")}
     if all(path.exists() for path in split_paths.values()):
         split_idx = {name: torch.load(path, map_location="cpu") for name, path in split_paths.items()}
@@ -68,7 +95,7 @@ def load_split_indices(split_dir, logger=None, split_seed=42):
                 split_idx["train"].numel(),
                 split_idx["valid"].numel(),
                 split_idx["test"].numel(),
-            )
+        )
         return split_idx
     raise FileNotFoundError(f"Split files not found under {split_dir}")
 
