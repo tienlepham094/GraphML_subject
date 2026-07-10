@@ -6,6 +6,7 @@ import scipy.sparse as sp
 import torch
 
 
+# split balance label in train/val/test
 def build_stratified_split(labels, train_ratio=0.6, valid_ratio=0.2, seed=42):
     rng = np.random.default_rng(seed)
     labels_np = labels.cpu().numpy()

@@ -2,13 +2,26 @@
 
 ## Purpose
 
-This project targets node classification on `ogbn-products`. It contains two main training paths:
+This project targets node classification on `AWS computer product`. It contains two main training paths:
 
 - `GAMLP_original/train_gamlp_products.py`: a simplified PyG reproduction of original GAMLP ideas.
 - `train_retrieval_gamlp_products.py`: an improved Retrieval-Guided Adaptive Multi-Hop GAMLP model.
 
-Both scripts are designed for Kaggle, use `PygNodePropPredDataset`, and precompute multi-hop features with `torch_sparse.SparseTensor`.
-
+## Dataset
+AWS Computer
+```
+amazon_co_buy_computer = {
+  "num_nodes": 13752,
+  "num_edges_directed": 491722,
+  "num_node_features": 767,
+  "num_classes": 10,
+  "split_sizes": {
+    "train": 8246,
+    "valid": 2746,
+    "test": 2760
+  }
+}
+```
 ## Original GAMLP Architecture
 
 GAMLP stands for Graph Attention Multi-Layer Perceptron. It follows a decoupled GNN design:
@@ -19,13 +32,6 @@ GAMLP stands for Graph Attention Multi-Layer Perceptron. It follows a decoupled 
 4. Combine hop representations.
 5. Classify nodes with an MLP head.
 
-For `ogbn-products`, the input is a list of features:
-
-```text
-X_0, X_1, X_2, ..., X_K
-```
-
-where `X_0` is the original node feature and `X_i` is the mean-aggregated feature after `i` graph propagation steps.
 
 ### R-GAMLP
 
@@ -51,7 +57,6 @@ RLU can improve benchmark performance, but it increases training complexity and 
 The improved model adds semantic retrieval to the multi-hop GAMLP pipeline:
 
 ```text
-OGBN-Products
 -> precompute K-hop graph features
 -> build retrieval index from node embeddings
 -> retrieve top-k semantic neighbors
@@ -108,7 +113,6 @@ After graph and retrieval features are fused per hop, the model applies GAMLP-st
 ## Main Risks
 
 - Retrieval can reinforce feature bias if semantically similar nodes have different labels.
-- Exact torch retrieval is expensive on full `ogbn-products`; FAISS is recommended.
 - Top-k retrieved tensors and cached hop features require significant disk and memory.
 - Retrieval from raw features may be weaker than retrieval from trained embeddings.
 
