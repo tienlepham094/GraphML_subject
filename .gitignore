@@ -2,7 +2,7 @@ outputs/
 venv/
 .env
 data/
-
+.vscode
 
  Byte-compiled / optimized / DLL files
 __pycache__/
@@ -157,3 +157,4 @@ activemq-data/
 
 # SageMath parsed files
 *.sage.py
+.DS_Store
