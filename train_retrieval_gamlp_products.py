@@ -51,6 +51,13 @@ def parse_args():
     parser.add_argument("--retrieval-embedding", choices=["hop0", "mean_hops"], default="mean_hops")
     parser.add_argument("--retrieval-temp", type=float, default=0.07)
     parser.add_argument("--retrieval-chunk-size", type=int, default=256)
+    parser.add_argument("--trainable-retrieval", action="store_true")
+    parser.add_argument("--retrieval-embed-dim", type=int, default=128)
+    parser.add_argument("--retrieval-encoder-hidden", type=int, default=256)
+    parser.add_argument("--retrieval-encoder-layers", type=int, default=2)
+    parser.add_argument("--retrieval-update-every", type=int, default=10)
+    parser.add_argument("--retrieval-warmup-epochs", type=int, default=0)
+    parser.add_argument("--freeze-retrieval-encoder-after", type=int, default=-1)
     parser.add_argument("--faiss-index", choices=["hnsw", "flat"], default="hnsw")
     parser.add_argument("--faiss-hnsw-m", type=int, default=32)
     parser.add_argument("--faiss-ef-search", type=int, default=128)
@@ -238,6 +245,45 @@ def activation(name):
     return nn.ReLU()
 
 
+class RetrievalEmbeddingNet(nn.Module):
+    def __init__(self, in_feats, hidden, out_feats, n_layers, dropout):
+        super().__init__()
+        if n_layers < 1:
+            raise ValueError("n_layers must be >= 1")
+        layers = []
+        if n_layers == 1:
+            layers.append(nn.Linear(in_feats, out_feats))
+        else:
+            layers.append(nn.Linear(in_feats, hidden))
+            layers.append(nn.PReLU())
+            layers.append(nn.Dropout(dropout))
+            for _ in range(n_layers - 2):
+                layers.append(nn.Linear(hidden, hidden))
+                layers.append(nn.PReLU())
+                layers.append(nn.Dropout(dropout))
+            layers.append(nn.Linear(hidden, out_feats))
+        self.net = nn.Sequential(*layers)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        gain = nn.init.calculate_gain("relu")
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight, gain=gain)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, x):
+        return F.normalize(self.net(x.float()), p=2, dim=1)
+
+
+def should_refresh_retrieval(epoch, update_every, warmup_epochs):
+    if epoch == 0:
+        return True
+    if update_every <= 0 or epoch < warmup_epochs:
+        return False
+    return (epoch - warmup_epochs) % update_every == 0
+
+
 class RetrievalGAMLP(nn.Module):
     def __init__(self, nfeat, hidden, nclass, num_hops, args):
         super().__init__()
@@ -360,6 +406,21 @@ def build_retrieval_embedding(feats, mode):
     return F.normalize(emb, p=2, dim=1)
 
 
+def concat_hop_features(feats, idx):
+    return torch.cat([feat[idx].float() for feat in feats], dim=1)
+
+
+@torch.no_grad()
+def encode_retrieval_embeddings(encoder, feats, batch_size, device):
+    encoder.eval()
+    embeddings = []
+    all_idx = torch.arange(feats[0].size(0))
+    for batch in run_batches(all_idx, batch_size, shuffle=False):
+        x = concat_hop_features(feats, batch).to(device)
+        embeddings.append(encoder(x).cpu())
+    return torch.cat(embeddings, dim=0)
+
+
 @torch.no_grad()
 def retrieve_with_faiss(emb, topk, args, logger):
     try:
@@ -410,6 +471,49 @@ def remove_self_neighbors(neigh, sims, topk):
 
 
 @torch.no_grad()
+def aggregate_retrieved_features(feats, neighbors, scores, args, logger=None):
+    weights = F.softmax(scores / args.retrieval_temp, dim=1).float()
+    weights = torch.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
+    retrieved_features = []
+    out_dtype = torch.float16 if args.cache_dtype == "float16" else torch.float32
+    for hop, feat in enumerate(feats):
+        start = time.time()
+        chunks = []
+        for chunk_start in range(0, feat.size(0), args.aggregation_chunk_size):
+            chunk_end = min(chunk_start + args.aggregation_chunk_size, feat.size(0))
+            neigh_chunk = neighbors[chunk_start:chunk_end]
+            weight_chunk = weights[chunk_start:chunk_end]
+            agg = (feat[neigh_chunk].float() * weight_chunk.unsqueeze(-1)).sum(dim=1)
+            chunks.append(agg.to(out_dtype).cpu())
+        retrieved_features.append(torch.cat(chunks, dim=0))
+        if logger is not None:
+            logger.info("Aggregated retrieved hop %d in %.2fs", hop, time.time() - start)
+        gc.collect()
+    return retrieved_features
+
+
+@torch.no_grad()
+def compute_retrieval_from_embeddings(emb, feats, args, logger):
+    backend = args.retrieval_backend
+    if backend in ("auto", "faiss"):
+        try:
+            neighbors, scores = retrieve_with_faiss(emb, args.retrieval_topk, args, logger)
+            backend = "faiss"
+        except RuntimeError:
+            if args.retrieval_backend == "faiss":
+                raise
+            logger.info("FAISS unavailable; falling back to torch retrieval")
+            neighbors, scores = retrieve_with_torch(emb, args.retrieval_topk, args.retrieval_chunk_size, logger)
+            backend = "torch"
+    else:
+        neighbors, scores = retrieve_with_torch(emb, args.retrieval_topk, args.retrieval_chunk_size, logger)
+
+    logger.info("Aggregating retrieved hop features with backend=%s", backend)
+    retrieved_features = aggregate_retrieved_features(feats, neighbors, scores, args, logger)
+    return retrieved_features, neighbors, scores, backend
+
+
+@torch.no_grad()
 def compute_retrieval(feats, args, logger):
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -425,37 +529,7 @@ def compute_retrieval(feats, args, logger):
         return payload["retrieved_features"], payload["neighbors"], payload["scores"]
 
     emb = build_retrieval_embedding(feats, args.retrieval_embedding)
-    backend = args.retrieval_backend
-    if backend in ("auto", "faiss"):
-        try:
-            neighbors, scores = retrieve_with_faiss(emb, args.retrieval_topk, args, logger)
-            backend = "faiss"
-        except RuntimeError:
-            if args.retrieval_backend == "faiss":
-                raise
-            logger.info("FAISS unavailable; falling back to torch retrieval")
-            neighbors, scores = retrieve_with_torch(emb, args.retrieval_topk, args.retrieval_chunk_size, logger)
-            backend = "torch"
-    else:
-        neighbors, scores = retrieve_with_torch(emb, args.retrieval_topk, args.retrieval_chunk_size, logger)
-
-    weights = F.softmax(scores / args.retrieval_temp, dim=1).float()
-    weights = torch.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
-    retrieved_features = []
-    out_dtype = torch.float16 if args.cache_dtype == "float16" else torch.float32
-    logger.info("Aggregating retrieved hop features with backend=%s", backend)
-    for hop, feat in enumerate(feats):
-        start = time.time()
-        chunks = []
-        for chunk_start in range(0, feat.size(0), args.aggregation_chunk_size):
-            chunk_end = min(chunk_start + args.aggregation_chunk_size, feat.size(0))
-            neigh_chunk = neighbors[chunk_start:chunk_end]
-            weight_chunk = weights[chunk_start:chunk_end]
-            agg = (feat[neigh_chunk].float() * weight_chunk.unsqueeze(-1)).sum(dim=1)
-            chunks.append(agg.to(out_dtype).cpu())
-        retrieved_features.append(torch.cat(chunks, dim=0))
-        logger.info("Aggregated retrieved hop %d in %.2fs", hop, time.time() - start)
-        gc.collect()
+    retrieved_features, neighbors, scores, backend = compute_retrieval_from_embeddings(emb, feats, args, logger)
 
     if args.cache_retrieval:
         torch.save(
@@ -474,14 +548,61 @@ def run_batches(indices, batch_size, shuffle):
     return torch.utils.data.DataLoader(indices.cpu(), batch_size=batch_size, shuffle=shuffle, drop_last=False)
 
 
-def train_epoch(model, feats, ret_feats, labels, train_idx, optimizer, evaluator, batch_size, device):
+def trainable_retrieved_batch(retrieval_encoder, feats, batch, neighbors, args, device):
+    batch_neighbors = neighbors[batch].long()
+    flat_neighbors = batch_neighbors.reshape(-1)
+    all_ids = torch.cat([batch.long(), flat_neighbors], dim=0)
+    unique_ids, inverse = torch.unique(all_ids, sorted=False, return_inverse=True)
+    emb = retrieval_encoder(concat_hop_features(feats, unique_ids.cpu()).to(device))
+    batch_size = batch.numel()
+    topk = batch_neighbors.size(1)
+    query_emb = emb[inverse[:batch_size]]
+    neigh_emb = emb[inverse[batch_size:]].view(batch_size, topk, -1)
+    scores = (query_emb.unsqueeze(1) * neigh_emb).sum(dim=-1)
+    weights = F.softmax(scores / args.retrieval_temp, dim=1)
+    weights = torch.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
+    retrieved = []
+    for feat in feats:
+        neigh_feat = feat[flat_neighbors].float().to(device).view(batch_size, topk, -1)
+        retrieved.append((neigh_feat * weights.unsqueeze(-1)).sum(dim=1))
+    return retrieved
+
+
+@torch.no_grad()
+def rebuild_trainable_retrieval(retrieval_encoder, feats, args, logger, device):
+    logger.info("Rebuilding retrieval from trainable embeddings")
+    emb = encode_retrieval_embeddings(retrieval_encoder, feats, args.batch_size, device)
+    ret_feats, neighbors, scores, backend = compute_retrieval_from_embeddings(emb, feats, args, logger)
+    logger.info("Finished trainable retrieval rebuild with backend=%s", backend)
+    return ret_feats, neighbors, scores
+
+
+def train_epoch(
+    model,
+    feats,
+    ret_feats,
+    labels,
+    train_idx,
+    optimizer,
+    evaluator,
+    batch_size,
+    device,
+    retrieval_encoder=None,
+    neighbors=None,
+    args=None,
+):
     model.train()
+    if retrieval_encoder is not None:
+        retrieval_encoder.train()
     total_loss = 0.0
     total_examples = 0
     y_true, y_pred = [], []
     for batch in run_batches(train_idx, batch_size, shuffle=True):
         graph_batch = [feat[batch].to(device) for feat in feats]
-        ret_batch = [feat[batch].float().to(device) for feat in ret_feats]
+        if retrieval_encoder is None:
+            ret_batch = [feat[batch].float().to(device) for feat in ret_feats]
+        else:
+            ret_batch = trainable_retrieved_batch(retrieval_encoder, feats, batch, neighbors, args, device)
         y = labels[batch].to(device)
         out = model(graph_batch, ret_batch)
         loss = F.cross_entropy(out, y)
@@ -534,19 +655,42 @@ def train_model(args, run_id, device):
 
     data, labels, split_idx, num_classes = load_products(args.dataset_root, logger, split_seed=args.seed + run_id)
     feats = precompute_features(data, args.num_hops, args.cache_dir, args.cache_features, logger)
-    ret_feats, neighbors, scores = compute_retrieval(feats, args, logger)
     labels = labels.cpu()
     split_idx = {k: v.cpu() for k, v in split_idx.items()}
     evaluator = AccuracyEvaluator()
 
     model = RetrievalGAMLP(feats[0].size(1), args.hidden, num_classes, args.num_hops + 1, args).to(device)
+    retrieval_encoder = None
+    if args.trainable_retrieval:
+        if args.cache_retrieval:
+            logger.info("Ignoring --cache-retrieval during trainable retrieval because embeddings change during training")
+        retrieval_encoder = RetrievalEmbeddingNet(
+            in_feats=sum(feat.size(1) for feat in feats),
+            hidden=args.retrieval_encoder_hidden,
+            out_feats=args.retrieval_embed_dim,
+            n_layers=args.retrieval_encoder_layers,
+            dropout=args.dropout,
+        ).to(device)
+        if args.eval_only:
+            ret_feats, neighbors, scores = None, None, None
+        else:
+            ret_feats, neighbors, scores = rebuild_trainable_retrieval(retrieval_encoder, feats, args, logger, device)
+    else:
+        ret_feats, neighbors, scores = compute_retrieval(feats, args, logger)
     logger.info("Model params: %d", sum(p.numel() for p in model.parameters()))
+    if retrieval_encoder is not None:
+        logger.info("Retrieval encoder params: %d", sum(p.numel() for p in retrieval_encoder.parameters()))
 
     if args.eval_only:
         if not args.checkpoint:
             raise ValueError("--eval-only requires --checkpoint")
         checkpoint = torch.load(args.checkpoint, map_location=device)
         model.load_state_dict(checkpoint["model_state"])
+        if retrieval_encoder is not None:
+            if "retrieval_encoder_state" not in checkpoint:
+                raise ValueError("--eval-only with --trainable-retrieval requires checkpoint retrieval_encoder_state")
+            retrieval_encoder.load_state_dict(checkpoint["retrieval_encoder_state"])
+            ret_feats, neighbors, scores = rebuild_trainable_retrieval(retrieval_encoder, feats, args, logger, device)
         result = {
             "train_acc": evaluate(model, feats, ret_feats, labels, split_idx["train"], evaluator, args.batch_size, device),
             "valid_acc": evaluate(model, feats, ret_feats, labels, split_idx["valid"], evaluator, args.batch_size, device),
@@ -556,7 +700,10 @@ def train_model(args, run_id, device):
         logger.info("Eval-only results: %s", result)
         return result
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    params = list(model.parameters())
+    if retrieval_encoder is not None:
+        params += list(retrieval_encoder.parameters())
+    optimizer = torch.optim.Adam(params, lr=args.lr, weight_decay=args.weight_decay)
     best_val = -1.0
     best_test = -1.0
     best_epoch = -1
@@ -565,8 +712,31 @@ def train_model(args, run_id, device):
     ckpt_path = out_dir / "best_model.pt"
     for epoch in range(args.epochs):
         start = time.time()
+        if retrieval_encoder is not None and should_refresh_retrieval(
+            epoch, args.retrieval_update_every, args.retrieval_warmup_epochs
+        ):
+            ret_feats, neighbors, scores = rebuild_trainable_retrieval(retrieval_encoder, feats, args, logger, device)
+        if (
+            retrieval_encoder is not None
+            and args.freeze_retrieval_encoder_after >= 0
+            and epoch == args.freeze_retrieval_encoder_after
+        ):
+            for param in retrieval_encoder.parameters():
+                param.requires_grad_(False)
+            logger.info("Froze retrieval encoder at epoch=%d", epoch)
         loss, train_acc = train_epoch(
-            model, feats, ret_feats, labels, split_idx["train"], optimizer, evaluator, args.batch_size, device
+            model,
+            feats,
+            ret_feats,
+            labels,
+            split_idx["train"],
+            optimizer,
+            evaluator,
+            args.batch_size,
+            device,
+            retrieval_encoder=retrieval_encoder,
+            neighbors=neighbors,
+            args=args,
         )
         val_acc = None
         if epoch % args.eval_every == 0:
@@ -575,7 +745,10 @@ def train_model(args, run_id, device):
                 best_val = val_acc
                 best_epoch = epoch
                 best_test = evaluate(model, feats, ret_feats, labels, split_idx["test"], evaluator, args.batch_size, device)
-                torch.save({"model_state": model.state_dict(), "args": vars(args)}, ckpt_path)
+                checkpoint_payload = {"model_state": model.state_dict(), "args": vars(args)}
+                if retrieval_encoder is not None:
+                    checkpoint_payload["retrieval_encoder_state"] = retrieval_encoder.state_dict()
+                torch.save(checkpoint_payload, ckpt_path)
                 stale = 0
             else:
                 stale += args.eval_every
@@ -608,6 +781,9 @@ def train_model(args, run_id, device):
     if ckpt_path.exists():
         checkpoint = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(checkpoint["model_state"])
+        if retrieval_encoder is not None:
+            retrieval_encoder.load_state_dict(checkpoint["retrieval_encoder_state"])
+            ret_feats, neighbors, scores = rebuild_trainable_retrieval(retrieval_encoder, feats, args, logger, device)
     logits, hop_weights, ret_gates = predict_logits(model, feats, ret_feats, args.batch_size, device)
     torch.save(logits, out_dir / "logits.pt")
     np.save(out_dir / "logits.npy", logits.numpy())

@@ -7,7 +7,7 @@ import torch
 
 
 # split balance label in train/val/test
-def build_stratified_split(labels, train_ratio=0.6, valid_ratio=0.2, seed=42):
+def build_stratified_split(labels, train_ratio=0.6, valid_ratio=0.2, seed=42, split_dir=None):
     rng = np.random.default_rng(seed)
     labels_np = labels.cpu().numpy()
     split_parts = {"train": [], "valid": [], "test": []}
@@ -39,6 +39,11 @@ def build_stratified_split(labels, train_ratio=0.6, valid_ratio=0.2, seed=42):
             idx = np.array([], dtype=np.int64)
         rng.shuffle(idx)
         split_idx[name] = torch.from_numpy(idx).long()
+    if split_dir is not None:
+        split_dir = Path(split_dir)
+        split_dir.mkdir(parents=True, exist_ok=True)
+        for name, idx in split_idx.items():
+            torch.save(idx.cpu(), split_dir / f"{name}.pt")
     return split_idx
 
 
@@ -51,7 +56,24 @@ def find_amazon_computer_npz(root):
     return candidates[0]
 
 
-def load_products(root, logger, split_seed=42):
+def load_split_indices(split_dir, logger=None, split_seed=42):
+    split_dir = Path(split_dir)
+    split_paths = {name: split_dir / f"{name}.pt" for name in ("train", "valid", "test")}
+    if all(path.exists() for path in split_paths.values()):
+        split_idx = {name: torch.load(path, map_location="cpu") for name, path in split_paths.items()}
+        if logger is not None:
+            logger.info(
+                "Loaded split indices from %s | train=%d valid=%d test=%d",
+                split_dir,
+                split_idx["train"].numel(),
+                split_idx["valid"].numel(),
+                split_idx["test"].numel(),
+            )
+        return split_idx
+    raise FileNotFoundError(f"Split files not found under {split_dir}")
+
+
+def load_products(root, logger, split_seed=42, split_dir=None):
     npz_path = find_amazon_computer_npz(root)
     with np.load(npz_path, allow_pickle=True) as loader:
         loader = dict(loader)
@@ -73,7 +95,13 @@ def load_products(root, logger, split_seed=42):
 
     labels = torch.as_tensor(loader["labels"], dtype=torch.long).view(-1)
     num_classes = int(len(np.unique(loader["labels"])))
-    split_idx = build_stratified_split(labels, seed=split_seed)
+    split_dir = Path(split_dir) if split_dir is not None else Path(root) / "splits"
+    try:
+        split_idx = load_split_indices(split_dir, logger=logger, split_seed=split_seed)
+    except FileNotFoundError:
+        split_idx = build_stratified_split(labels, seed=split_seed, split_dir=split_dir)
+        if logger is not None:
+            logger.info("Saved split indices to %s", split_dir)
     data = SimpleNamespace(
         x=torch.as_tensor(x, dtype=torch.float32),
         edge_index=edge_index.long(),
