@@ -159,6 +159,8 @@ class TransformerGAMLP(nn.Module):
         super().__init__()
         if hidden % args.num_heads:
             raise ValueError("--hidden must be divisible by --num-heads")
+        if args.token_layers < 0:
+            raise ValueError("--token-layers must be non-negative")
         self.num_tokens = num_tokens
         self.use_label = use_label
         self.input_drop = nn.Dropout(args.input_drop)
@@ -167,18 +169,21 @@ class TransformerGAMLP(nn.Module):
             nn.Linear(in_feats, hidden), nn.GELU(), nn.LayerNorm(hidden)
         )
         self.token_position = nn.Parameter(torch.empty(1, num_tokens, hidden))
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=hidden,
-            nhead=args.num_heads,
-            dim_feedforward=hidden * args.ffn_multiplier,
-            dropout=args.attention_dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.token_encoder = nn.TransformerEncoder(
-            encoder_layer, num_layers=args.token_layers, norm=nn.LayerNorm(hidden)
-        )
+        if args.token_layers == 0:
+            self.token_encoder = nn.Identity()
+        else:
+            encoder_layer = nn.TransformerEncoderLayer(
+                d_model=hidden,
+                nhead=args.num_heads,
+                dim_feedforward=hidden * args.ffn_multiplier,
+                dropout=args.attention_dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.token_encoder = nn.TransformerEncoder(
+                encoder_layer, num_layers=args.token_layers, norm=nn.LayerNorm(hidden)
+            )
         self.pool_score = nn.Sequential(
             nn.LayerNorm(hidden), nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, 1)
         )
@@ -312,6 +317,12 @@ def run_once(args, run_id, device):
         "mode": args.mode,
         "method": "multi_operator_transformer_gamlp",
         "feature_tokens": token_names,
+        "model_config": {
+            "token_layers": args.token_layers,
+            "classifier_layers": args.classifier_layers,
+            "num_heads": args.num_heads,
+            "hop_dropout": args.hop_dropout,
+        },
         "best_val": stage_results[-1]["best_val"],
         "best_test": stage_results[-1]["best_test"],
         "stages": stage_results,
