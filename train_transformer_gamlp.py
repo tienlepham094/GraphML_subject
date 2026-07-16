@@ -160,7 +160,8 @@ class TransformerGAMLP(nn.Module):
                 nn.init.ones_(module.weight)
                 nn.init.zeros_(module.bias)
 
-    def forward(self, feature_list):
+    def forward(self, feature_list, label_emb=None):
+        """Classify multi-hop feature tokens; label_emb is unused in plain mode."""
         if len(feature_list) != self.num_tokens:
             raise ValueError(f"Expected {self.num_tokens} feature tokens, received {len(feature_list)}")
         tokens = torch.stack([self.input_drop(feature) for feature in feature_list], dim=1)
